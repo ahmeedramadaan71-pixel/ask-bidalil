@@ -361,7 +361,10 @@ function validateCitations(text, evidence) {
     const hok = new Set(evidence.hadiths.map((h) => 'H:' + h.c + ':' + h.n));
     const cited = [...text.matchAll(/\[(Q|H):([^\]]{1,40})\]/g)].map((m) => m[1] + ':' + m[2].trim());
     const bad = cited.filter((c) => (c.startsWith('Q:') ? !qok.has(c) : !hok.has(c)));
-    return { cited: [...new Set(cited)], bad, ok: cited.length > 0 && bad.length === 0 };
+    // لو الموديل قال إن الأدلة مش كفاية (وده مسموح بقاعدة رقم ٣) مفيش مراجع أصلًا،
+    // فمانرفضهوش — ده رد صحيح ومقصود، وبنعرضه للزائر ونحفظ السؤال لصاحب الموقع.
+    const refuse = cited.length === 0 && /(مش كفاي|مش كفايه|غير كفاي|غير كافيه|تسأل عالم|اسأل عالم|يسأل عالم)/.test(text);
+    return { cited: [...new Set(cited)], bad, ok: cited.length > 0 && bad.length === 0, refuse };
 }
 
 const RL = new Map();
@@ -430,6 +433,17 @@ async function handleAsk(req, res, body) {
         });
     }
     const v = validateCitations(ai.text, { ayahs: quran, hadiths: hadith });
+    if (v.refuse) {
+        await addQuestion(question);
+        return json(res, 200, {
+            mode: 'scholar',
+            answer: ai.text,
+            question,
+            quran: [],
+            hadith: [],
+            notice: 'الأدلة المتاحة مش كافية للإجابة على السؤال ده، والسؤال اتسجل عند صاحب الموقع عشان يجاوب عليه بنفسه.',
+        });
+    }
     if (!v.ok) {
         await addQuestion(question);
         return json(res, 200, {
