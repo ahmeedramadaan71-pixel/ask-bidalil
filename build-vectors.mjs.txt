@@ -8,7 +8,7 @@ const BASE = process.env.GEMINI_BASE || 'https://generativelanguage.googleapis.c
 const MODEL = process.env.GEMINI_EMBED_MODEL || 'gemini-embedding-001';
 const DIMS = Number(process.env.VEC_DIMS || 768);
 const BATCH = Number(process.env.BATCH || 100);
-const MAX_CHARS = Number(process.env.MAX_CHARS || 500);
+const MAX_CHARS = Number(process.env.MAX_CHARS || 200);
 const VEC_PATH = process.env.VEC_PATH || 'data.vec';
 const REFS_PATH = process.env.REFS_PATH || 'data.refs';
 
@@ -50,6 +50,7 @@ const seen = new Set();
 });
 
 console.log('إجمالي النصوص بعد إزالة التكرار: ' + items.length);
+console.log('الأولوية: القرآن الأول (' + (bundle.ayahs || []).reduce((n, x) => n + (x || []).length, 0) + ' آية)، وبعده الحديث.');
 
 let done = 0;
 if (fs.existsSync(REFS_PATH) && fs.existsSync(VEC_PATH)) {
@@ -126,6 +127,11 @@ for (let i = done; i < items.length; i += BATCH) {
         } else {
             const txt = await res.text();
             lastError = res.status + ': ' + txt.slice(0, 300);
+            // لو الحصة اليومية خلصت، مفيش فايدة من إعادة المحاولة — بنوقف فورًا عشان مايضيعش وقت
+            if (/PerDay/i.test(txt) || /per day/i.test(txt) || /daily/i.test(txt)) {
+                stopped = 'الحصة اليومية خلصت';
+                break;
+            }
             if (res.status === 429 || res.status >= 500) {
                 const wait = retryDelayMs(txt) || Math.min(90000, 15000 * attempt);
                 console.log('محاولة ' + attempt + ': ' + res.status + '، هستنى ' + Math.round(wait / 1000) + ' ثانية');
@@ -154,6 +160,10 @@ const finished = fs.readFileSync(REFS_PATH, 'utf8').split('\n').filter(Boolean).
 console.log('تم: ' + finished + ' من ' + items.length);
 if (finished < items.length) {
     console.log('اتوقف قبل ما يخلص: ' + (stopped || 'لسه فاضل'));
+    if (/الحصة اليومية/.test(stopped)) {
+        console.log('الحصة اليومية للمفتاح خلصت. شغّل الـworkflow تاني بعد ١٠:٠٠ صباحًا بتوقيت القاهرة — هيكمّل من ' + finished + ' بالظبط.');
+        process.exit(2);
+    }
     console.log('شغّل الـworkflow تاني وهو هيكمّل من ' + finished);
     process.exit(1);
 }

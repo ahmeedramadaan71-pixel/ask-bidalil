@@ -491,7 +491,7 @@ function ensureVectors() {
         }
         const buf = fs.readFileSync(VEC_PATH);
         const refs = fs.readFileSync(REFS_PATH, 'utf8').split('\n').filter(Boolean);
-        if (refs.length < 30000) {
+        if (refs.length < 5000) {
             console.error('[vec] البصمات ناقصة (' + refs.length + ' بصمة)، هنستخدم البحث بالكلمات لحد ما تكتمل');
             return null;
         }
