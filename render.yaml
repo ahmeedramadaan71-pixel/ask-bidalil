@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: ask-bidalil
+    runtime: node
+    plan: free
+    buildCommand: "echo لا حاجة لبناء"
+    startCommand: "node server.mjs"
+    envVars:
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: NODE_VERSION
+        value: "20"
