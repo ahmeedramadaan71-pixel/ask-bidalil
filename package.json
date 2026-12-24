@@ -2,8 +2,5 @@
   "name": "ask-bidalil",
   "version": "1.0.0",
   "private": true,
-  "type": "module",
-  "description": "اسأل بدليل — موقع أسئلة عن الإسلام بإجابات موثقة من القرآن والسنة",
-  "scripts": { "start": "node server.mjs" },
-  "engines": { "node": ">=18" }
+  "description": "اسأل بدليل - موقع أسئلة دينية بإجابات موثقة"
 }
