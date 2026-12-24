@@ -121,7 +121,9 @@ function searchQuran(q, limit = 4) {
         }
     }
     out.sort((x, y) => y.score - x.score || x.s - y.s || x.a - y.a);
-    return out.slice(0, limit).map((r) => ({
+    // نرفض الآيات اللي جايبها أقل من ٩٠٪ من أعلى نتيجة، عشان مانعرضش آيات مش متعلقة بالسؤال
+    const bestScore = out.length ? out[0].score : 0;
+    return out.filter((r) => r.score >= bestScore * 0.9).slice(0, limit).map((r) => ({
         s: r.s, a: r.a,
         text: QURAN.ayahs[r.s - 1][r.a - 1],
         tafsir: TAFSIR[r.s + ':' + r.a] || '',
