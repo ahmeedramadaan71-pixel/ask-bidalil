@@ -49,6 +49,8 @@ const seen = new Set();
     items.push({ ref, text: String(h[3]).slice(0, MAX_CHARS) });
 });
 
+const MAX_ITEMS = Number(process.env.MAX_ITEMS || 0);
+if (MAX_ITEMS > 0) items.length = Math.min(items.length, MAX_ITEMS);
 console.log('إجمالي النصوص بعد إزالة التكرار: ' + items.length);
 console.log('الأولوية: القرآن الأول (' + (bundle.ayahs || []).reduce((n, x) => n + (x || []).length, 0) + ' آية)، وبعده الحديث.');
 
@@ -88,7 +90,7 @@ for (let i = done; i < items.length; i += BATCH) {
         })),
     };
     let ok = false;
-    for (let attempt = 1; attempt <= 12 && !ok; attempt++) {
+    for (let attempt = 1; attempt <= 40 && !ok; attempt++) {
         let res = null;
         try {
             res = await fetch(BASE + '/v1beta/models/' + MODEL + ':batchEmbedContents?key=' + encodeURIComponent(KEY), {
@@ -133,7 +135,7 @@ for (let i = done; i < items.length; i += BATCH) {
                 break;
             }
             if (res.status === 429 || res.status >= 500) {
-                const wait = retryDelayMs(txt) || Math.min(90000, 15000 * attempt);
+                const wait = retryDelayMs(txt) || Math.min(120000, 20000 + 5000 * attempt);
                 console.log('محاولة ' + attempt + ': ' + res.status + '، هستنى ' + Math.round(wait / 1000) + ' ثانية');
                 await sleep(wait);
             } else {
@@ -150,7 +152,7 @@ for (let i = done; i < items.length; i += BATCH) {
     if (i % (BATCH * 5) === 0) {
         console.log('خلصت ' + Math.min(i + BATCH, items.length) + ' من ' + items.length);
     }
-    await sleep(2000);
+    await sleep(Number(process.env.GAP_MS || 8000));
 }
 
 fs.closeSync(vecFd);
