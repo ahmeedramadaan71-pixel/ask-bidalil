@@ -1,0 +1,147 @@
+import fs from 'node:fs';
+import zlib from 'node:zlib';
+
+// بيبني بصمات (embeddings) لكل آية وحديث في data.json.gz ويحفظهم في data.vec + data.refs.
+// بيشتغل جوّه GitHub Actions، وبيقدر يكمّل من حيث وقف لو اتقطع.
+const KEY = process.env.GEMINI_API_KEY || '';
+const BASE = process.env.GEMINI_BASE || 'https://generativelanguage.googleapis.com';
+const MODEL = process.env.GEMINI_EMBED_MODEL || 'gemini-embedding-001';
+const DIMS = Number(process.env.VEC_DIMS || 768);
+const BATCH = Number(process.env.BATCH || 100);
+const VEC_PATH = process.env.VEC_PATH || 'data.vec';
+const REFS_PATH = process.env.REFS_PATH || 'data.refs';
+
+if (!KEY) {
+    console.error('GEMINI_API_KEY مش موجود في البيئة');
+    process.exit(1);
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const DIAC = /[\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06ED\u0640]/g;
+function norm(s) {
+    return (s || '')
+        .replace(DIAC, '')
+        .replace(/[^\u0621-\u064A0-9\s]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
+const bundle = JSON.parse(zlib.gunzipSync(fs.readFileSync('data.json.gz')).toString('utf8'));
+
+const items = [];
+const seen = new Set();
+(bundle.ayahs || []).forEach((surah, si) => {
+    (surah || []).forEach((text, ai) => {
+        const ref = 'Q:' + (si + 1) + ':' + (ai + 1);
+        const sig = norm(text).slice(0, 160);
+        if (!sig || seen.has(sig)) return;
+        seen.add(sig);
+        items.push({ ref, text: String(text).slice(0, 900) });
+    });
+});
+(bundle.hadith || []).forEach((h) => {
+    const ref = 'H:' + h[0] + ':' + h[1];
+    const sig = norm(h[3]).slice(0, 160);
+    if (!sig || seen.has(sig)) return;
+    seen.add(sig);
+    items.push({ ref, text: String(h[3]).slice(0, 900) });
+});
+
+console.log('إجمالي النصوص بعد إزالة التكرار: ' + items.length);
+
+let done = 0;
+if (fs.existsSync(REFS_PATH) && fs.existsSync(VEC_PATH)) {
+    const lines = fs.readFileSync(REFS_PATH, 'utf8').split('\n').filter(Boolean);
+    const bytes = fs.statSync(VEC_PATH).size;
+    if (lines.length * DIMS === bytes && lines.length && lines[0] === items[0].ref) {
+        done = lines.length;
+        console.log('بنكمّل من ' + done);
+    } else {
+        console.log('الملفات القديمة مش متوافقة، هبدأ من الأول');
+        fs.rmSync(VEC_PATH, { force: true });
+        fs.rmSync(REFS_PATH, { force: true });
+    }
+}
+
+const vecFd = fs.openSync(VEC_PATH, 'a');
+const refFd = fs.openSync(REFS_PATH, 'a');
+
+let stopped = '';
+for (let i = done; i < items.length; i += BATCH) {
+    const chunk = items.slice(i, i + BATCH);
+    const body = {
+        requests: chunk.map((it) => ({
+            model: 'models/' + MODEL,
+            content: { parts: [{ text: it.text }] },
+            taskType: 'RETRIEVAL_DOCUMENT',
+            outputDimensionality: DIMS,
+        })),
+    };
+    let ok = false;
+    for (let attempt = 1; attempt <= 6 && !ok; attempt++) {
+        let res;
+        try {
+            res = await fetch(BASE + '/v1beta/models/' + MODEL + ':batchEmbedContents?key=' + encodeURIComponent(KEY), {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify(body),
+            });
+        } catch (e) {
+            console.error('شبكة: ' + e.message);
+            await sleep(2000 * attempt);
+            continue;
+        }
+        if (res.ok) {
+            const data = await res.json();
+            const embs = (data && data.embeddings) || [];
+            if (embs.length !== chunk.length) {
+                stopped = 'ردّ بعدد بصمات مختلف: ' + embs.length + ' من ' + chunk.length;
+                break;
+            }
+            const bytes = Buffer.alloc(chunk.length * DIMS);
+            let off = 0;
+            for (const e of embs) {
+                const v = e.values || [];
+                let n = 0;
+                for (let d = 0; d < DIMS; d++) n += v[d] * v[d];
+                n = Math.sqrt(n) || 1;
+                for (let d = 0; d < DIMS; d++) {
+                    const q = Math.max(-127, Math.min(127, Math.round((v[d] / n) * 127)));
+                    bytes[off++] = q & 0xff;
+                }
+            }
+            fs.writeSync(vecFd, bytes);
+            fs.writeSync(refFd, chunk.map((x) => x.ref).join('\n') + '\n');
+            ok = true;
+        } else {
+            const txt = await res.text();
+            if (res.status === 429 || res.status >= 500) {
+                console.log('محاولة ' + attempt + ': ' + res.status + '، هستنى شوية');
+                await sleep(3000 * attempt);
+            } else {
+                stopped = res.status + ': ' + txt.slice(0, 300);
+                break;
+            }
+        }
+    }
+    if (stopped) break;
+    if (!ok) {
+        stopped = 'الدفعة اللي عند ' + i + ' فشلت بعد كل المحاولات';
+        break;
+    }
+    if (i % (BATCH * 10) === 0) {
+        console.log('خلصت ' + Math.min(i + BATCH, items.length) + ' من ' + items.length);
+    }
+    await sleep(150);
+}
+
+fs.closeSync(vecFd);
+fs.closeSync(refFd);
+
+const finished = fs.readFileSync(REFS_PATH, 'utf8').split('\n').filter(Boolean).length;
+console.log('تم: ' + finished + ' من ' + items.length);
+if (stopped) {
+    console.log('اتوقف قبل ما يخلص: ' + stopped);
+    console.log('المرة الجاية هيكمّل من ' + finished);
+}

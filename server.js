@@ -367,6 +367,209 @@ function validateCitations(text, evidence) {
     return { cited: [...new Set(cited)], bad, ok: cited.length > 0 && bad.length === 0, refuse };
 }
 
+function dedupeEvidence(list) {
+    const seen = new Set();
+    const out = [];
+    for (const x of list) {
+        const k = x && typeof x.s === 'number' ? 'Q:' + x.s + ':' + x.a : 'H:' + (x && x.c) + ':' + (x && x.n);
+        if (seen.has(k)) continue;
+        seen.add(k);
+        out.push(x);
+    }
+    return out;
+}
+
+const EXPAND_PROMPT = [
+    'أنت بتساعد محرك بحث بسيط في القرآن والسنة.',
+    'خد سؤال الزائر وارجّع سطر واحد بس فيه من ٤ لـ٦ كلمات بحث بالعربية الفصحى مفصولة بفاصلة.',
+    'اختار كلمات محتمل تكون موجودة في النص القرآني أو الحديثي (مثال: الصيام، الصوم، عرفة، فضل، حكم، كفارة، يمين).',
+    'ممنوع أي شرح أو ترقيم أو جُمل. كلمات بس.',
+].join('\n');
+
+const JUDGE_PROMPT = [
+    'أنت تحكم على ملاءمة أدلة لسؤال عن الإسلام.',
+    'هتاخد سؤال الزائر وقائمة أدلة مرقّمة، وترجّع JSON بس بالشكل: {"keep":[أرقام الأدلة الملائمة]}',
+    'خد الدليل بس لو نصه فعلاً بيتكلم عن نفس موضوع السؤال أو جزء منه. لو مش متأكد، ارميه.',
+    'لو مفيش أي دليل ملائم ارجّع {"keep":[]}.',
+    'ممنوع أي كلام برّه الـJSON.',
+].join('\n');
+
+async function callGeminiRaw(systemPrompt, userText, maxTokens) {
+    let lastErr = '';
+    for (const model of MODELS) {
+        try {
+            const res = await fetch(
+                GEMINI_BASE + '/v1beta/models/' + model + ':generateContent?key=' + encodeURIComponent(GEMINI_KEY),
+                {
+                    method: 'POST',
+                    headers: { 'content-type': 'application/json' },
+                    body: JSON.stringify({
+                        systemInstruction: { parts: [{ text: systemPrompt }] },
+                        contents: [{ role: 'user', parts: [{ text: userText }] }],
+                        generationConfig: { temperature: 0, maxOutputTokens: maxTokens || 400, topP: 0.9 },
+                    }),
+                }
+            );
+            const data = await res.json();
+            if (!res.ok) {
+                lastErr = (data && data.error && data.error.message) || ('HTTP ' + res.status);
+                if (res.status === 404) continue;
+                return { ok: false, error: lastErr, model };
+            }
+            const parts = (data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts) || [];
+            const text = parts.map((p) => p.text || '').join('').trim();
+            if (!text) { lastErr = 'empty'; continue; }
+            return { ok: true, text, model };
+        } catch (e) {
+            lastErr = e.message;
+        }
+    }
+    return { ok: false, error: lastErr || 'no model available' };
+}
+
+async function expandQuery(question) {
+    if (!GEMINI_KEY) return '';
+    const r = await callGeminiRaw(EXPAND_PROMPT, 'السؤال: ' + question, 60);
+    if (!r.ok) return '';
+    return r.text.replace(/[\r\n]+/g, ' ').replace(/["'«».]/g, '').slice(0, 200).trim();
+}
+
+async function judgeEvidence(question, items) {
+    if (!items.length) return [];
+    const lines = items.map((it, i) => '[' + (i + 1) + '] ' + String(it.text || '').slice(0, 400));
+    const user = 'السؤال: ' + question + '\n\nالأدلة:\n' + lines.join('\n');
+    const r = await callGeminiRaw(JUDGE_PROMPT, user, 200);
+    if (!r.ok) return items.map((it) => it.id);
+    const m = r.text.match(/\{[\s\S]*\}/);
+    if (!m) return items.map((it) => it.id);
+    let keep = null;
+    try { keep = JSON.parse(m[0]).keep; } catch { return items.map((it) => it.id); }
+    if (!Array.isArray(keep)) return items.map((it) => it.id);
+    const out = new Set();
+    for (const n of keep) {
+        const idx = Number(n);
+        if (Number.isFinite(idx) && idx >= 1 && idx <= items.length) out.add(items[idx - 1].id);
+    }
+    return [...out];
+}
+
+// ---- بحث دلالي بالبصمات: بيشتغل بس لو data.vec و data.refs موجودين في الريبو ----
+const VEC_DIMS = 768;
+const EMB_MODEL = process.env.GEMINI_EMBED_MODEL || 'gemini-embedding-001';
+const VEC_PATH = path.join(__dirname, 'data.vec');
+const REFS_PATH = path.join(__dirname, 'data.refs');
+let VEC = null;
+let REFS = null;
+let VEC_STATE = 0;
+
+function ensureVectors() {
+    if (VEC_STATE) return VEC;
+    VEC_STATE = 2;
+    try {
+        if (!fs.existsSync(VEC_PATH) || !fs.existsSync(REFS_PATH)) {
+            console.log('[vec] مفيش بصمات، هنستخدم البحث بالكلمات');
+            return null;
+        }
+        const buf = fs.readFileSync(VEC_PATH);
+        const refs = fs.readFileSync(REFS_PATH, 'utf8').split('\n').filter(Boolean);
+        if (refs.length * VEC_DIMS !== buf.length) {
+            console.error('[vec] حجم الملفات مش متوافق: ' + refs.length + ' × ' + VEC_DIMS + ' ≠ ' + buf.length);
+            return null;
+        }
+        VEC = new Int8Array(buf.buffer, buf.byteOffset, buf.length);
+        REFS = refs;
+        VEC_STATE = 1;
+        console.log('[vec] ' + refs.length + ' بصمة محمّلة');
+        return VEC;
+    } catch (e) {
+        console.error('[vec] فشل تحميل البصمات: ' + e.message);
+        return null;
+    }
+}
+
+let HAD_MAP = null;
+function hadithMap() {
+    if (HAD_MAP) return HAD_MAP;
+    HAD_MAP = new Map();
+    for (const h of HADITH) HAD_MAP.set(h[0] + ':' + h[1], h);
+    return HAD_MAP;
+}
+
+function ayahEvidence(s, a) {
+    const text = (QURAN.ayahs[s - 1] || [])[a - 1];
+    if (!text) return null;
+    return { s, a, text, tafsir: TAFSIR[s + ':' + a] || '', surah: QURAN.surahs[s - 1], url: 'https://quran.com/' + s + '/' + a };
+}
+
+function refToEvidence(ref) {
+    const p = String(ref).split(':');
+    if (p[0] === 'Q') return ayahEvidence(Number(p[1]), Number(p[2]));
+    if (p[0] === 'H') {
+        const h = hadithMap().get(p[1] + ':' + p[2]);
+        if (!h) return null;
+        return { c: h[0], collection: COLL[h[0]] || h[0], n: h[1], grade: h[2] || '', text: h[3], url: 'https://sunnah.com/' + h[0] + ':' + h[1] };
+    }
+    return null;
+}
+
+async function embedQuery(text) {
+    if (!GEMINI_KEY || !ensureVectors()) return null;
+    try {
+        const res = await fetch(
+            GEMINI_BASE + '/v1beta/models/' + EMB_MODEL + ':batchEmbedContents?key=' + encodeURIComponent(GEMINI_KEY),
+            {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({
+                    requests: [
+                        {
+                            model: 'models/' + EMB_MODEL,
+                            content: { parts: [{ text: String(text).slice(0, 900) }] },
+                            taskType: 'RETRIEVAL_QUERY',
+                            outputDimensionality: VEC_DIMS,
+                        },
+                    ],
+                }),
+            }
+        );
+        if (!res.ok) {
+            console.error('[vec] query embed HTTP ' + res.status);
+            return null;
+        }
+        const data = await res.json();
+        const v = (data.embeddings && data.embeddings[0] && data.embeddings[0].values) || [];
+        if (v.length !== VEC_DIMS) {
+            console.error('[vec] أبعاد غلط: ' + v.length);
+            return null;
+        }
+        let n = 0;
+        for (let i = 0; i < VEC_DIMS; i++) n += v[i] * v[i];
+        n = Math.sqrt(n) || 1;
+        const q = new Int8Array(VEC_DIMS);
+        for (let i = 0; i < VEC_DIMS; i++) q[i] = Math.max(-127, Math.min(127, Math.round((v[i] / n) * 127)));
+        return q;
+    } catch (e) {
+        console.error('[vec] query embed فشل: ' + e.message);
+        return null;
+    }
+}
+
+function semanticRefs(qvec, k) {
+    if (!ensureVectors() || !qvec) return [];
+    const n = REFS.length;
+    const scores = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+        let sc = 0;
+        const base = i * VEC_DIMS;
+        for (let d = 0; d < VEC_DIMS; d++) sc += VEC[base + d] * qvec[d];
+        scores[i] = sc;
+    }
+    const idx = new Array(n);
+    for (let i = 0; i < n; i++) idx[i] = i;
+    idx.sort((a, b) => scores[b] - scores[a]);
+    return idx.slice(0, k).map((i) => ({ ref: REFS[i], score: scores[i] }));
+}
+
 const RL = new Map();
 function rateLimited(ip) {
     const now = Date.now();
@@ -408,11 +611,28 @@ async function handleAsk(req, res, body) {
         });
     }
 
-    const quran = searchQuran(question, 4);
-    const hadith = searchHadith(question, 6);
+    // تلات حاجات بالتوازي: توسيع السؤال، بصمة السؤال (لو البصمات موجودة)، والبحث بالكلمات.
+    const [expanded, qvec, baseQ, baseH] = await Promise.all([
+        expandQuery(question),
+        embedQuery(question),
+        Promise.resolve(searchQuran(question, 6)),
+        Promise.resolve(searchHadith(question, 8)),
+    ]);
+    const extraQ = expanded ? searchQuran(expanded, 6) : [];
+    const extraH = expanded ? searchHadith(expanded, 8) : [];
+    const semQ = [];
+    const semH = [];
+    for (const r of semanticRefs(qvec, 8)) {
+        const ev = refToEvidence(r.ref);
+        if (!ev) continue;
+        if (typeof ev.s === 'number') semQ.push(ev);
+        else semH.push(ev);
+    }
+    const quran = dedupeEvidence(semQ.concat(baseQ, extraQ)).slice(0, 8);
+    const hadith = dedupeEvidence(semH.concat(baseH, extraH)).slice(0, 10);
     const weak = quran.length === 0 && hadith.length === 0;
 
-    if (!GEMINI_KEY || weak) {
+    if (!GEMINI_KEY) {
         await addQuestion(question);
         return json(res, 200, {
             mode: 'evidence', question, quran, hadith,
@@ -423,16 +643,34 @@ async function handleAsk(req, res, body) {
         });
     }
 
-    const ai = await callGemini(question, { ayahs: quran, hadiths: hadith });
+    // بوابة الملاءمة: الموديل يشوف الأدلة المرشّحة ويقول أيها فعلاً متعلق بالسؤال.
+    const items = quran
+        .map((v) => ({ id: 'Q:' + v.s + ':' + v.a, text: v.text }))
+        .concat(hadith.map((h) => ({ id: 'H:' + h.c + ':' + h.n, text: h.text })));
+    const keep = new Set(weak ? [] : await judgeEvidence(question, items));
+    const quranK = quran.filter((v) => keep.has('Q:' + v.s + ':' + v.a));
+    const hadithK = hadith.filter((h) => keep.has('H:' + h.c + ':' + h.n));
+
+    if (!quranK.length && !hadithK.length) {
+        await addQuestion(question);
+        return json(res, 200, {
+            mode: 'scholar',
+            answer: 'الأدلة المتاحة مش كفاية للإجابة على السؤال ده، والأفضل تسأل عالمًا.',
+            question, quran: [], hadith: [],
+            notice: 'السؤال اتسجل عند صاحب الموقع عشان يجاوب عليه بنفسه.',
+        });
+    }
+
+    const ai = await callGemini(question, { ayahs: quranK, hadiths: hadithK });
     if (!ai.ok) {
         await addQuestion(question);
         return json(res, 200, {
-            mode: 'evidence', question, quran, hadith,
+            mode: 'evidence', question, quran: quranK, hadith: hadithK,
             answer: 'دي أقرب النصوص اللي لقيتها لسؤالك.',
             notice: 'الموديل مش متاح دلوقتي (' + ai.error + '). النصوص معروضة زي ما هي، والسؤال اتسجل في لوحة الإدارة.',
         });
     }
-    const v = validateCitations(ai.text, { ayahs: quran, hadiths: hadith });
+    const v = validateCitations(ai.text, { ayahs: quranK, hadiths: hadithK });
     if (v.refuse) {
         await addQuestion(question);
         return json(res, 200, {
@@ -447,18 +685,21 @@ async function handleAsk(req, res, body) {
     if (!v.ok) {
         await addQuestion(question);
         return json(res, 200, {
-            mode: 'evidence', question, quran, hadith,
+            mode: 'evidence', question, quran: quranK, hadith: hadithK,
             answer: 'دي أقرب النصوص اللي لقيتها لسؤالك.',
             notice: 'إجابة الموديل اتلغت لأنها استشهدت بمرجع مش موجود في النصوص اللي اتلقّت، والسؤال اتسجل في لوحة الإدارة.',
             rejected: ai.text,
         });
     }
+    // نعرض بس الأدلة اللي الإجابة استشهدت بيها فعلاً.
+    const cited = new Set(v.cited);
+    const quranShown = quranK.filter((x) => cited.has('Q:' + x.s + ':' + x.a));
+    const hadithShown = hadithK.filter((h) => cited.has('H:' + h.c + ':' + h.n));
     return json(res, 200, {
-        mode: 'ai', answer: ai.text, question, quran, hadith, model: ai.model,
+        mode: 'ai', answer: ai.text, question, quran: quranShown, hadith: hadithShown, model: ai.model,
         notice: 'الإجابة دي مكتوبة من النصوص اللي تحت بس، وكل مرجع فيها موجود في النصوص. ولو المسألة شخصية أو خلافية، اسأل عالمًا.',
     });
 }
-
 async function requestHandler(req, res) {
     const url = new URL(req.url, 'http://' + (req.headers.host || 'localhost'));
     try {
@@ -530,6 +771,7 @@ if (require.main === module) {
         console.log('الموديل: ' + (GEMINI_KEY ? 'مفعّل' : 'مش مفعّل (GEMINI_API_KEY مش موجود)'));
         console.log('لوحة الإدارة: ' + (ADMIN_PASSWORD ? 'مفعّلة' : 'مقفولة (ADMIN_PASSWORD مش موجود)'));
         console.log('التخزين: ' + (useRedis ? 'Upstash Redis' : 'ملف محلي (' + STORE_PATH + ')'));
+        console.log('البصمات: ' + (ensureVectors() ? REFS.length + ' بصمة' : 'مش موجودة (بحث بالكلمات بس)'));
         if (DATA_ERROR) console.log('[data] ' + DATA_ERROR);
     });
 }

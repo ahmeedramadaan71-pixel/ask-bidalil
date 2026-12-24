@@ -7,7 +7,7 @@
   ],
   "functions": {
     "api/index.js": {
-      "includeFiles": "data.json.gz",
+      "includeFiles": "data.*",
       "maxDuration": 60
     }
   }
