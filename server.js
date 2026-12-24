@@ -379,6 +379,25 @@ function dedupeEvidence(list) {
     return out;
 }
 
+function mergeEvidence(keywordList, semanticList, cap) {
+    const out = [];
+    const seen = new Set();
+    const keyOf = (x) => (x && typeof x.s === 'number' ? 'Q:' + x.s + ':' + x.a : 'H:' + (x && x.c) + ':' + (x && x.n));
+    const n = Math.max(keywordList.length, semanticList.length);
+    for (let i = 0; i < n; i++) {
+        for (const list of [keywordList, semanticList]) {
+            const x = list[i];
+            if (!x) continue;
+            const k = keyOf(x);
+            if (seen.has(k)) continue;
+            seen.add(k);
+            out.push(x);
+            if (out.length >= cap) return out;
+        }
+    }
+    return out;
+}
+
 const EXPAND_PROMPT = [
     'أنت بتساعد محرك بحث بسيط في القرآن والسنة.',
     'خد سؤال الزائر وارجّع سطر واحد بس فيه من ٤ لـ٦ كلمات بحث بالعربية الفصحى مفصولة بفاصلة.',
@@ -472,6 +491,10 @@ function ensureVectors() {
         }
         const buf = fs.readFileSync(VEC_PATH);
         const refs = fs.readFileSync(REFS_PATH, 'utf8').split('\n').filter(Boolean);
+        if (refs.length < 30000) {
+            console.error('[vec] البصمات ناقصة (' + refs.length + ' بصمة)، هنستخدم البحث بالكلمات لحد ما تكتمل');
+            return null;
+        }
         if (refs.length * VEC_DIMS !== buf.length) {
             console.error('[vec] حجم الملفات مش متوافق: ' + refs.length + ' × ' + VEC_DIMS + ' ≠ ' + buf.length);
             return null;
@@ -628,8 +651,9 @@ async function handleAsk(req, res, body) {
         if (typeof ev.s === 'number') semQ.push(ev);
         else semH.push(ev);
     }
-    const quran = dedupeEvidence(semQ.concat(baseQ, extraQ)).slice(0, 8);
-    const hadith = dedupeEvidence(semH.concat(baseH, extraH)).slice(0, 10);
+    // بنخلط نتايج البحث بالكلمات مع نتايج البصمات بالتناوب، عشان ولا مصدر يزحم التاني
+    const quran = mergeEvidence(baseQ.concat(extraQ), semQ, 8);
+    const hadith = mergeEvidence(baseH.concat(extraH), semH, 10);
     const weak = quran.length === 0 && hadith.length === 0;
 
     if (!GEMINI_KEY) {
