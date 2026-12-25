@@ -173,20 +173,41 @@ function searchHadith(q, limit = 6) {
     return out;
 }
 
+const WEAK = new Set(
+    'افضل أفضل نوع انواع أنواع دين ديني اسلام إسلام سلام السلام عليكم الشرع شرع مساله مسألة حكمه حكمها راي رأي حاجه حاجة حاله حالة شخص واحد ناس كتير قليل شويه شوية معني معنى فضل'.split(' ')
+);
+
+function stems(s) {
+    return tokens(s)
+        .map((t) => { const a = t.replace(/^و/, ''); const b = a.replace(/^ال/, ''); return b.length >= 3 ? b : a; })
+        .filter((t) => t.length > 1 && !WEAK.has(t));
+}
+
 function matchCurated(q, extra = []) {
     const qn = norm(q);
-    const tk = tokens(q);
     if (!qn) return null;
+    const qt = stems(q);
+    if (!qt.length) return null;
+    const qset = new Set(qt);
     let best = null;
-    const all = LIB_NORM.concat(extra.map((e) => ({ e, hay: norm(e.title + ' ' + (e.keys || []).join(' ') + ' ' + e.answer) })));
-    for (const item of all) {
-        const e = item.e;
-        const keyHit = (e.keys || []).some((k) => qn.includes(norm(k)));
-        const hits = tk.filter((t) => item.hay.includes(t)).length;
-        const ratio = tk.length ? hits / tk.length : 0;
-        const score = (keyHit ? 2 : 0) + ratio;
-        const strong = keyHit || (tk.length > 0 && ratio >= 0.8);
-        if (strong && (!best || score > best.score)) best = { entry: e, score };
+    const all = LIB.concat(extra);
+    for (const e of all) {
+        const kset = new Set(stems((e.keys || []).join(' ')));
+        const tset = new Set(stems(e.title || ''));
+        let shared = 0;
+        let longest = 0;
+        let inTitle = 0;
+        for (const t of qset) {
+            if (kset.has(t)) {
+                shared++;
+                if (t.length > longest) longest = t.length;
+            }
+            if (tset.has(t)) inTitle++;
+        }
+        const strong = shared >= 2 || (shared === 1 && longest >= 5) || inTitle >= 2 || (qt.length <= 2 && shared >= 1 && longest >= 3);
+        if (!strong) continue;
+        const score = shared * 3 + inTitle * 2 + (qn === norm(e.title || '') ? 5 : 0);
+        if (!best || score > best.score) best = { entry: e, score };
     }
     return best ? best.entry : null;
 }
