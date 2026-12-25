@@ -174,12 +174,12 @@ function searchHadith(q, limit = 6) {
 }
 
 const WEAK = new Set(
-    'افضل أفضل نوع انواع أنواع دين ديني اسلام إسلام سلام السلام عليكم الشرع شرع مساله مسألة حكمه حكمها راي رأي حاجه حاجة حاله حالة شخص واحد ناس كتير قليل شويه شوية معني معنى فضل'.split(' ')
+    'افضل أفضل نوع انواع أنواع دين ديني اسلام إسلام سلام السلام عليكم الشرع شرع مساله مسألة حكمه حكمها راي رأي حاجه حاجة حاله حالة شخص واحد ناس كتير قليل شويه شوية معني معنى فضل احد'.split(' ')
 );
 
 function stems(s) {
     return tokens(s)
-        .map((t) => { const a = t.replace(/^و/, ''); const b = a.replace(/^ال/, ''); return b.length >= 3 ? b : a; })
+        .map((t) => { let a = t; if (a.length > 4 && a.indexOf('لل') === 0) a = 'ال' + a.slice(2); a = a.replace(/^[وفبك]/, ''); const b = a.replace(/^ال/, ''); const o = b.length >= 3 ? b : a; return o.length >= 3 ? o : t; })
         .filter((t) => t.length > 1 && !WEAK.has(t));
 }
 
@@ -204,7 +204,7 @@ function matchCurated(q, extra = []) {
             }
             if (tset.has(t)) inTitle++;
         }
-        const strong = shared >= 2 || (shared === 1 && longest >= 5) || inTitle >= 2 || (qt.length <= 2 && shared >= 1 && longest >= 3);
+        const strong = shared >= 2 || (shared === 1 && longest >= 5) || inTitle >= 2 || (qt.length <= 2 && shared >= 1 && longest >= 3 && inTitle >= 1);
         if (!strong) continue;
         const score = shared * 3 + inTitle * 2 + (qn === norm(e.title || '') ? 5 : 0);
         if (!best || score > best.score) best = { entry: e, score };
@@ -738,6 +738,8 @@ const isAdmin = (req) => Boolean(ADMIN_PASSWORD) && req.headers['x-admin'] === A
 async function handleAsk(req, res, body) {
     const question = String(body.question || '').trim().slice(0, 500);
     if (!question) return json(res, 400, { error: 'اكتب السؤال الأول' });
+    const letterCount = (question.match(/[\u0621-\u064Aa-zA-Z]/g) || []).length;
+    if (letterCount < 2) return json(res, 400, { error: 'اكتب سؤالك بالحروف عشان أقدر أساعدك' });
     const ip = req.socket.remoteAddress || 'x';
     if (rateLimited(ip)) return json(res, 429, { error: 'عدد الأسئلة كتير في وقت قصير. جرّب بعد شوية.' });
 
