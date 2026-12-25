@@ -473,8 +473,16 @@ async function judgeEvidence(question, items) {
 }
 
 // ---- بحث دلالي بالبصمات: بيشتغل بس لو data.vec و data.refs موجودين في الريبو ----
-const VEC_DIMS = 768;
+let VEC_DIMS = 768;
 const EMB_MODEL = process.env.GEMINI_EMBED_MODEL || 'gemini-embedding-001';
+// لو COHERE_API_KEY موجود، بصمة السؤال بتتحسب من Cohere (نفس المزوّد اللي بنى الملفات)
+const COHERE_KEY = process.env.COHERE_API_KEY || '';
+const COHERE_MODEL = process.env.COHERE_EMBED_MODEL || 'embed-v4.0';
+const COHERE_BASE = process.env.COHERE_BASE || 'https://api.cohere.com';
+// أو Jina لو المفتاح بتاعه هو اللي موجود
+const JINA_KEY = process.env.JINA_API_KEY || '';
+const JINA_MODEL = process.env.JINA_EMBED_MODEL || 'jina-embeddings-v5-text-small';
+const JINA_BASE = process.env.JINA_BASE || 'https://api.jina.ai';
 const VEC_PATH = path.join(__dirname, 'data.vec');
 const REFS_PATH = path.join(__dirname, 'data.refs');
 let VEC = null;
@@ -495,6 +503,9 @@ function ensureVectors() {
             console.error('[vec] البصمات ناقصة (' + refs.length + ' بصمة)، هنستخدم البحث بالكلمات لحد ما تكتمل');
             return null;
         }
+        // بنستنتج الأبعاد من حجم الملف، عشان يشتغل مع أي مزوّد (768 أو 1024)
+        const guess = buf.length / refs.length;
+        if (Number.isInteger(guess) && guess >= 64 && guess <= 4096) VEC_DIMS = guess;
         if (refs.length * VEC_DIMS !== buf.length) {
             console.error('[vec] حجم الملفات مش متوافق: ' + refs.length + ' × ' + VEC_DIMS + ' ≠ ' + buf.length);
             return null;
@@ -535,8 +546,90 @@ function refToEvidence(ref) {
     return null;
 }
 
+async function embedQueryCohere(text) {
+    try {
+        const body = {
+            model: COHERE_MODEL,
+            texts: [String(text).slice(0, 900)],
+            input_type: 'search_query',
+            embedding_types: ['int8'],
+            truncate: 'END',
+        };
+        if (!/v3/.test(COHERE_MODEL)) body.output_dimension = VEC_DIMS;
+        const res = await fetch(COHERE_BASE + '/v2/embed', {
+            method: 'POST',
+            headers: { authorization: 'Bearer ' + COHERE_KEY, 'content-type': 'application/json' },
+            body: JSON.stringify(body),
+        });
+        if (!res.ok) {
+            console.error('[vec] cohere query embed HTTP ' + res.status);
+            return null;
+        }
+        const data = await res.json();
+        const e = (data && data.embeddings) || {};
+        const raw = Array.isArray(e) ? e : e.int8 || e.float || null;
+        const v = (raw && raw[0]) || [];
+        if (v.length !== VEC_DIMS) {
+            console.error('[vec] أبعاد غلط: ' + v.length + ' ≠ ' + VEC_DIMS);
+            return null;
+        }
+        const q = new Int8Array(VEC_DIMS);
+        if (Array.isArray(e) || e.int8) {
+            for (let i = 0; i < VEC_DIMS; i++) q[i] = Math.max(-127, Math.min(127, Math.round(v[i])));
+        } else {
+            let n = 0;
+            for (let i = 0; i < VEC_DIMS; i++) n += v[i] * v[i];
+            n = Math.sqrt(n) || 1;
+            for (let i = 0; i < VEC_DIMS; i++) q[i] = Math.max(-127, Math.min(127, Math.round((v[i] / n) * 127)));
+        }
+        return q;
+    } catch (e) {
+        console.error('[vec] cohere query embed فشل: ' + e.message);
+        return null;
+    }
+}
+
+async function embedQueryJina(text) {
+    try {
+        const res = await fetch(JINA_BASE + '/v1/embeddings', {
+            method: 'POST',
+            headers: { authorization: 'Bearer ' + JINA_KEY, 'content-type': 'application/json' },
+            body: JSON.stringify({
+                model: JINA_MODEL,
+                task: 'retrieval.query',
+                dimensions: VEC_DIMS,
+                normalized: true,
+                input: [String(text).slice(0, 900)],
+            }),
+        });
+        if (!res.ok) {
+            console.error('[vec] jina query embed HTTP ' + res.status);
+            return null;
+        }
+        const data = await res.json();
+        const rows = (data && data.data) || [];
+        const v = (rows[0] && (rows[0].embedding || rows[0].embeddings)) || [];
+        if (v.length !== VEC_DIMS) {
+            console.error('[vec] أبعاد غلط: ' + v.length + ' ≠ ' + VEC_DIMS);
+            return null;
+        }
+        const q = new Int8Array(VEC_DIMS);
+        let n = 0;
+        for (let i = 0; i < VEC_DIMS; i++) n += v[i] * v[i];
+        n = Math.sqrt(n) || 1;
+        for (let i = 0; i < VEC_DIMS; i++) q[i] = Math.max(-127, Math.min(127, Math.round((v[i] / n) * 127)));
+        return q;
+    } catch (e) {
+        console.error('[vec] jina query embed فشل: ' + e.message);
+        return null;
+    }
+}
+
 async function embedQuery(text) {
-    if (!GEMINI_KEY || !ensureVectors()) return null;
+    if (!ensureVectors()) return null;
+    if (COHERE_KEY) return embedQueryCohere(text);
+    if (JINA_KEY) return embedQueryJina(text);
+    if (!GEMINI_KEY) return null;
     try {
         const res = await fetch(
             GEMINI_BASE + '/v1beta/models/' + EMB_MODEL + ':batchEmbedContents?key=' + encodeURIComponent(GEMINI_KEY),
@@ -792,7 +885,7 @@ if (require.main === module) {
     http.createServer(requestHandler).listen(PORT, () => {
         console.log('اسأل بدليل شغال على http://localhost:' + PORT);
         console.log('القرآن: ' + QURAN.ayahs.length + ' سورة، التفسير: ' + Object.keys(TAFSIR).length + ' آية، الأحاديث: ' + HADITH.length);
-        console.log('الموديل: ' + (GEMINI_KEY ? 'مفعّل' : 'مش مفعّل (GEMINI_API_KEY مش موجود)'));
+        console.log('البصمات: ' + (COHERE_KEY ? 'Cohere ' + COHERE_MODEL : JINA_KEY ? 'Jina ' + JINA_MODEL : 'Gemini ' + EMB_MODEL) + (GEMINI_KEY ? ' / الإجابات: مفعّلة' : ' / الإجابات: مش مفعّلة (GEMINI_API_KEY مش موجود)'));
         console.log('لوحة الإدارة: ' + (ADMIN_PASSWORD ? 'مفعّلة' : 'مقفولة (ADMIN_PASSWORD مش موجود)'));
         console.log('التخزين: ' + (useRedis ? 'Upstash Redis' : 'ملف محلي (' + STORE_PATH + ')'));
         console.log('البصمات: ' + (ensureVectors() ? REFS.length + ' بصمة' : 'مش موجودة (بحث بالكلمات بس)'));

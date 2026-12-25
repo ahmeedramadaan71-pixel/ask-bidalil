@@ -2,18 +2,29 @@ import fs from 'node:fs';
 import zlib from 'node:zlib';
 
 // بيبني بصمات (embeddings) لكل آية وحديث في data.json.gz ويحفظهم في data.vec + data.refs.
-// بيشتغل جوّه GitHub Actions، وبيقدر يكمّل من حيث وقف لو اتقطع أو لو الطبقة المجانية حدّت المعدل.
-const KEY = process.env.GEMINI_API_KEY || '';
-const BASE = process.env.GEMINI_BASE || 'https://generativelanguage.googleapis.com';
-const MODEL = process.env.GEMINI_EMBED_MODEL || 'gemini-embedding-001';
-const DIMS = Number(process.env.VEC_DIMS || 768);
-const BATCH = Number(process.env.BATCH || 100);
+// بيشتغل جوّه GitHub Actions، وبيقدر يكمّل من حيث وقف لو اتقطع أو لو الحصة خلصت.
+// بيختار المزوّد لوحده: لو COHERE_API_KEY موجود بيستخدم Cohere، وإلا بيستخدم Gemini.
+// مفتاح جوجل بيبدأ بـ AIza؛ أي مفتاح تاني في GEMINI_API_KEY بيتعامل كأنه مفتاح Cohere
+// (عشان لو حب يغيّر قيمة السر القديم بدل ما يضيف سر جديد)
+const RAW_GEMINI = process.env.GEMINI_API_KEY || '';
+const LOOKS_GEMINI = !RAW_GEMINI || /^AIza/.test(RAW_GEMINI);
+const COHERE_KEY = process.env.COHERE_API_KEY || (LOOKS_GEMINI ? '' : RAW_GEMINI);
+const GEMINI_KEY = LOOKS_GEMINI ? RAW_GEMINI : '';
+const GEMINI_BASE = process.env.GEMINI_BASE || 'https://generativelanguage.googleapis.com';
+const GEMINI_MODEL = process.env.GEMINI_EMBED_MODEL || 'gemini-embedding-001';
+const COHERE_BASE = process.env.COHERE_BASE || 'https://api.cohere.com';
+const JINA_KEY = process.env.JINA_API_KEY || '';
+const JINA_BASE = process.env.JINA_BASE || 'https://api.jina.ai';
+const JINA_MODEL = process.env.JINA_EMBED_MODEL || 'jina-embeddings-v5-text-small';
+const JINA_BATCH = Number(process.env.JINA_BATCH || 64);
+const JINA_DIMS = Number(process.env.VEC_DIMS || 1024);
 const MAX_CHARS = Number(process.env.MAX_CHARS || 200);
 const VEC_PATH = process.env.VEC_PATH || 'data.vec';
 const REFS_PATH = process.env.REFS_PATH || 'data.refs';
+const META_PATH = process.env.META_PATH || 'data.vec.meta';
 
-if (!KEY) {
-    console.error('GEMINI_API_KEY مش موجود في البيئة');
+if (!COHERE_KEY && !JINA_KEY && !GEMINI_KEY) {
+    console.error('مفيش مفتاح: لازم COHERE_API_KEY أو JINA_API_KEY أو GEMINI_API_KEY في البيئة');
     process.exit(1);
 }
 
@@ -54,22 +65,8 @@ if (MAX_ITEMS > 0) items.length = Math.min(items.length, MAX_ITEMS);
 console.log('إجمالي النصوص بعد إزالة التكرار: ' + items.length);
 console.log('الأولوية: القرآن الأول (' + (bundle.ayahs || []).reduce((n, x) => n + (x || []).length, 0) + ' آية)، وبعده الحديث.');
 
-let done = 0;
-if (fs.existsSync(REFS_PATH) && fs.existsSync(VEC_PATH)) {
-    const lines = fs.readFileSync(REFS_PATH, 'utf8').split('\n').filter(Boolean);
-    const bytes = fs.statSync(VEC_PATH).size;
-    if (lines.length && lines.length * DIMS === bytes && lines[0] === items[0].ref) {
-        done = lines.length;
-        console.log('بنكمّل من ' + done);
-    } else {
-        console.log('الملفات القديمة مش متوافقة، هبدأ من الأول');
-        fs.rmSync(VEC_PATH, { force: true });
-        fs.rmSync(REFS_PATH, { force: true });
-    }
-}
-
-const vecFd = fs.openSync(VEC_PATH, 'a');
-const refFd = fs.openSync(REFS_PATH, 'a');
+// ---------- Gemini ----------
+const GEMINI_BATCH = Number(process.env.BATCH || 100);
 
 function retryDelayMs(txt) {
     const m = String(txt || '').match(/"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/);
@@ -77,71 +74,253 @@ function retryDelayMs(txt) {
     return 0;
 }
 
-let stopped = '';
-let lastError = '';
-for (let i = done; i < items.length; i += BATCH) {
-    const chunk = items.slice(i, i + BATCH);
+async function geminiBatch(texts, dims) {
     const body = {
-        requests: chunk.map((it) => ({
-            model: 'models/' + MODEL,
-            content: { parts: [{ text: it.text }] },
+        requests: texts.map((t) => ({
+            model: 'models/' + GEMINI_MODEL,
+            content: { parts: [{ text: t }] },
             taskType: 'RETRIEVAL_DOCUMENT',
-            outputDimensionality: DIMS,
+            outputDimensionality: dims,
         })),
     };
+    const res = await fetch(GEMINI_BASE + '/v1beta/models/' + GEMINI_MODEL + ':batchEmbedContents?key=' + encodeURIComponent(GEMINI_KEY), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+    });
+    if (!res.ok) {
+        const txt = await res.text();
+        return { ok: false, status: res.status, txt };
+    }
+    const data = await res.json();
+    const embs = (data && data.embeddings) || [];
+    if (embs.length !== texts.length) return { ok: false, status: 0, txt: 'ردّ بعدد بصمات مختلف: ' + embs.length + ' من ' + texts.length };
+    return { ok: true, vectors: embs.map((e) => e.values || []) };
+}
+
+// ---------- Cohere ----------
+// Cohere بيرجّع int8 جاهز (بدون تحويل)، وأبعاده 768 لو الموديل embed-v4.0، و1024 لو v3.
+const COHERE_CANDIDATES = [
+    { model: process.env.COHERE_EMBED_MODEL || 'embed-v4.0', dims: Number(process.env.VEC_DIMS || 768), withDim: true },
+    { model: 'embed-multilingual-v3.0', dims: 1024, withDim: false },
+];
+const COHERE_BATCH = Number(process.env.COHERE_BATCH || 96);
+
+async function cohereBatch(model, dims, withDim, texts, inputType) {
+    const body = { model, texts, input_type: inputType, embedding_types: ['int8'], truncate: 'END' };
+    if (withDim) body.output_dimension = dims;
+    const res = await fetch(COHERE_BASE + '/v2/embed', {
+        method: 'POST',
+        headers: { authorization: 'Bearer ' + COHERE_KEY, 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+    });
+    if (!res.ok) {
+        const txt = await res.text();
+        const ra = Number(res.headers.get('retry-after') || 0);
+        return { ok: false, status: res.status, txt, retryAfter: ra };
+    }
+    const data = await res.json();
+    const e = (data && data.embeddings) || {};
+    const raw = Array.isArray(e) ? e : e.int8 || e.float || e.int8_embeddings || null;
+    if (!Array.isArray(raw) || raw.length !== texts.length) {
+        return { ok: false, status: 0, txt: 'ردّ بشكل غير متوقع: ' + JSON.stringify(data).slice(0, 200) };
+    }
+    return { ok: true, vectors: raw, int8: Boolean(e.int8) };
+}
+
+// ---------- Jina ----------
+async function jinaBatch(model, dims, texts, task) {
+    const body = { model, task, dimensions: dims, normalized: true, input: texts };
+    const res = await fetch(JINA_BASE + '/v1/embeddings', {
+        method: 'POST',
+        headers: { authorization: 'Bearer ' + JINA_KEY, 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+    });
+    if (!res.ok) {
+        const txt = await res.text();
+        const ra = Number(res.headers.get('retry-after') || 0);
+        return { ok: false, status: res.status, txt, retryAfter: ra };
+    }
+    const data = await res.json();
+    const rows = (data && data.data) || [];
+    if (rows.length !== texts.length) {
+        return { ok: false, status: 0, txt: 'ردّ بعدد بصمات مختلف: ' + rows.length + ' من ' + texts.length };
+    }
+    const vectors = rows.map((r) => r.embedding || r.embeddings || []);
+    const tokens = (data && data.usage && data.usage.total_tokens) || 0;
+    return { ok: true, vectors, int8: false, tokens };
+}
+
+// ---------- اختيار المزوّد والأبعاد ----------
+let provider = '';
+let model = '';
+let dims = 0;
+let cohereWithDim = false;
+
+async function chooseProvider() {
+    if (COHERE_KEY) {
+        for (const c of COHERE_CANDIDATES) {
+            let r = null;
+            try {
+                r = await cohereBatch(c.model, c.dims, c.withDim, [items[0].text], 'search_document');
+            } catch (e) {
+                console.error('شبكة: ' + e.message);
+                return false;
+            }
+            if (r.ok && r.vectors[0] && r.vectors[0].length === c.dims) {
+                provider = 'cohere';
+                model = c.model;
+                dims = c.dims;
+                cohereWithDim = c.withDim;
+                console.log('المزوّد: Cohere، الموديل: ' + model + '، الأبعاد: ' + dims);
+                return true;
+            }
+            if (r.status === 401 || r.status === 403) {
+                console.error('المفتاح مرفوض (' + r.status + '): اتأكد إن COHERE_API_KEY مظبوط');
+                return false;
+            }
+            console.log('Cohere ' + c.model + ' مش متاح (' + (r.status || '') + '): ' + String(r.txt || '').slice(0, 160));
+        }
+        console.error('مفيش موديل Cohere متاح للمفتاح ده');
+        return false;
+    }
+    if (JINA_KEY) {
+        let r = null;
+        try {
+            r = await jinaBatch(JINA_MODEL, JINA_DIMS, [items[0].text], 'retrieval.passage');
+        } catch (e) {
+            console.error('شبكة: ' + e.message);
+            return false;
+        }
+        if (r.ok && r.vectors[0] && r.vectors[0].length === JINA_DIMS) {
+            provider = 'jina';
+            model = JINA_MODEL;
+            dims = JINA_DIMS;
+            console.log('المزوّد: Jina، الموديل: ' + model + '، الأبعاد: ' + dims);
+            return true;
+        }
+        if (r.status === 401 || r.status === 403) {
+            console.error('مفتاح Jina مرفوض (' + r.status + '): اتأكد إن JINA_API_KEY مظبوط');
+            return false;
+        }
+        console.log('Jina مش متاح (' + (r.status || '') + '): ' + String(r.txt || '').slice(0, 160));
+        return false;
+    }
+    provider = 'gemini';
+    model = GEMINI_MODEL;
+    dims = Number(process.env.VEC_DIMS || 768);
+    console.log('المزوّد: Gemini، الموديل: ' + model + '، الأبعاد: ' + dims);
+    return true;
+}
+
+if (!(await chooseProvider())) process.exit(1);
+
+const signature = provider + '|' + model + '|' + dims;
+let previous = '';
+try {
+    previous = fs.readFileSync(META_PATH, 'utf8').trim();
+} catch (e) {
+    previous = '';
+}
+// الملفات القديمة اللي من غير بصمة مزوّد بتعتبر Gemini 768 (زي اللي في الريبو حاليًا)
+if (!previous && provider === 'gemini' && dims === 768) previous = signature;
+
+let done = 0;
+if (previous === signature && fs.existsSync(REFS_PATH) && fs.existsSync(VEC_PATH)) {
+    const lines = fs.readFileSync(REFS_PATH, 'utf8').split('\n').filter(Boolean);
+    const bytes = fs.statSync(VEC_PATH).size;
+    if (lines.length && lines.length * dims === bytes && lines[0] === items[0].ref) {
+        done = lines.length;
+        console.log('بنكمّل من ' + done);
+    } else {
+        console.log('الملفات القديمة مش متوافقة، هبدأ من الأول');
+    }
+}
+if (!done) {
+    fs.rmSync(VEC_PATH, { force: true });
+    fs.rmSync(REFS_PATH, { force: true });
+    fs.writeFileSync(META_PATH, signature + '\n');
+}
+
+if (!fs.existsSync(META_PATH)) fs.writeFileSync(META_PATH, signature + '\n');
+const vecFd = fs.openSync(VEC_PATH, 'a');
+const refFd = fs.openSync(REFS_PATH, 'a');
+
+function packInt8(vectors, useAsIs) {
+    const bytes = Buffer.alloc(vectors.length * dims);
+    let off = 0;
+    for (const v of vectors) {
+        if (useAsIs) {
+            for (let d = 0; d < dims; d++) {
+                const x = Math.round(v[d] || 0);
+                bytes[off++] = Math.max(-127, Math.min(127, x)) & 0xff;
+            }
+        } else {
+            let n = 0;
+            for (let d = 0; d < dims; d++) n += v[d] * v[d];
+            n = Math.sqrt(n) || 1;
+            for (let d = 0; d < dims; d++) {
+                bytes[off++] = Math.max(-127, Math.min(127, Math.round((v[d] / n) * 127))) & 0xff;
+            }
+        }
+    }
+    return bytes;
+}
+
+let stopped = '';
+let lastError = '';
+const BATCH = provider === 'cohere' ? COHERE_BATCH : provider === 'jina' ? JINA_BATCH : GEMINI_BATCH;
+const GAP_MS = Number(process.env.GAP_MS || (provider === 'cohere' ? 3000 : provider === 'jina' ? 250 : 8000));
+let tokensUsed = 0;
+
+for (let i = done; i < items.length; i += BATCH) {
+    const chunk = items.slice(i, i + BATCH);
+    const texts = chunk.map((x) => x.text);
     let ok = false;
     for (let attempt = 1; attempt <= 40 && !ok; attempt++) {
-        let res = null;
+        let r = null;
         try {
-            res = await fetch(BASE + '/v1beta/models/' + MODEL + ':batchEmbedContents?key=' + encodeURIComponent(KEY), {
-                method: 'POST',
-                headers: { 'content-type': 'application/json' },
-                body: JSON.stringify(body),
-            });
+            r = provider === 'cohere'
+                ? await cohereBatch(model, dims, cohereWithDim, texts, 'search_document')
+                : provider === 'jina'
+                    ? await jinaBatch(model, dims, texts, 'retrieval.passage')
+                    : await geminiBatch(texts, dims);
         } catch (e) {
             lastError = 'شبكة: ' + e.message;
             console.log('محاولة ' + attempt + ': ' + lastError);
             await sleep(15000);
             continue;
         }
-        if (res.ok) {
-            const data = await res.json();
-            const embs = (data && data.embeddings) || [];
-            if (embs.length !== chunk.length) {
-                stopped = 'ردّ بعدد بصمات مختلف: ' + embs.length + ' من ' + chunk.length;
-                break;
-            }
-            const bytes = Buffer.alloc(chunk.length * DIMS);
-            let off = 0;
-            for (const e of embs) {
-                const v = e.values || [];
-                let n = 0;
-                for (let d = 0; d < DIMS; d++) n += v[d] * v[d];
-                n = Math.sqrt(n) || 1;
-                for (let d = 0; d < DIMS; d++) {
-                    const q = Math.max(-127, Math.min(127, Math.round((v[d] / n) * 127)));
-                    bytes[off++] = q & 0xff;
-                }
-            }
-            fs.writeSync(vecFd, bytes);
+        if (r.ok) {
+            if (r.tokens) tokensUsed += r.tokens;
+            fs.writeSync(vecFd, packInt8(r.vectors, Boolean(r.int8)));
             fs.writeSync(refFd, chunk.map((x) => x.ref).join('\n') + '\n');
             ok = true;
+            break;
+        }
+        lastError = (r.status || '') + ': ' + String(r.txt || '').slice(0, 300);
+        // مفتاح غلط أو صلاحية مرفوضة: مفيش فايدة من التكرار
+        if (r.status === 401 || r.status === 403) {
+            stopped = 'المفتاح مرفوض (' + r.status + ')';
+            break;
+        }
+        // حصة يومية خلصت عند Gemini
+        if (provider === 'gemini' && (/PerDay/i.test(r.txt) || /per day/i.test(r.txt) || /daily/i.test(r.txt))) {
+            stopped = 'الحصة اليومية خلصت';
+            break;
+        }
+        // عند Cohere: موديل مش متاح
+        if (provider === 'cohere' && (r.status === 400 || r.status === 404) && /model/i.test(String(r.txt))) {
+            stopped = 'الموديل مش متاح: ' + lastError;
+            break;
+        }
+        if (r.status === 429 || r.status >= 500 || r.status === 0) {
+            const wait = r.retryAfter ? Math.min(120000, r.retryAfter * 1000 + 2000) : (retryDelayMs(r.txt) || Math.min(120000, 20000 + 5000 * attempt));
+            console.log('محاولة ' + attempt + ': ' + (r.status || 'ردّ غير متوقع') + '، هستنى ' + Math.round(wait / 1000) + ' ثانية');
+            await sleep(wait);
         } else {
-            const txt = await res.text();
-            lastError = res.status + ': ' + txt.slice(0, 300);
-            // لو الحصة اليومية خلصت، مفيش فايدة من إعادة المحاولة — بنوقف فورًا عشان مايضيعش وقت
-            if (/PerDay/i.test(txt) || /per day/i.test(txt) || /daily/i.test(txt)) {
-                stopped = 'الحصة اليومية خلصت';
-                break;
-            }
-            if (res.status === 429 || res.status >= 500) {
-                const wait = retryDelayMs(txt) || Math.min(120000, 20000 + 5000 * attempt);
-                console.log('محاولة ' + attempt + ': ' + res.status + '، هستنى ' + Math.round(wait / 1000) + ' ثانية');
-                await sleep(wait);
-            } else {
-                stopped = lastError;
-                break;
-            }
+            stopped = lastError;
+            break;
         }
     }
     if (stopped) break;
@@ -152,13 +331,14 @@ for (let i = done; i < items.length; i += BATCH) {
     if (i % (BATCH * 5) === 0) {
         console.log('خلصت ' + Math.min(i + BATCH, items.length) + ' من ' + items.length);
     }
-    await sleep(Number(process.env.GAP_MS || 8000));
+    await sleep(GAP_MS);
 }
 
 fs.closeSync(vecFd);
 fs.closeSync(refFd);
 
 const finished = fs.readFileSync(REFS_PATH, 'utf8').split('\n').filter(Boolean).length;
+if (tokensUsed) console.log('التوكنز المستخدمة في التشغيل ده: ' + tokensUsed);
 console.log('تم: ' + finished + ' من ' + items.length);
 if (finished < items.length) {
     console.log('اتوقف قبل ما يخلص: ' + (stopped || 'لسه فاضل'));
