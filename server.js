@@ -483,6 +483,10 @@ const COHERE_BASE = process.env.COHERE_BASE || 'https://api.cohere.com';
 const JINA_KEY = process.env.JINA_API_KEY || '';
 const JINA_MODEL = process.env.JINA_EMBED_MODEL || 'jina-embeddings-v5-text-small';
 const JINA_BASE = process.env.JINA_BASE || 'https://api.jina.ai';
+// عتبات بوابة الملاءمة: البصمات بترجع تشابه (cosine) من الضرب الداخلي على int8
+const SEM_K = Number(process.env.SEM_K || 12);
+const SEM_DROP_COS = Number(process.env.SEM_DROP_COS || 0.1);
+const SEM_KEEP_COS = Number(process.env.SEM_KEEP_COS || 0.3);
 const VEC_PATH = path.join(__dirname, 'data.vec');
 const REFS_PATH = path.join(__dirname, 'data.refs');
 let VEC = null;
@@ -738,9 +742,14 @@ async function handleAsk(req, res, body) {
     const extraH = expanded ? searchHadith(expanded, 8) : [];
     const semQ = [];
     const semH = [];
-    for (const r of semanticRefs(qvec, 8)) {
+    const cosById = new Map();
+    for (const r of semanticRefs(qvec, SEM_K)) {
+        const cos = r.score / (127 * 127 * VEC_DIMS);
+        if (cos < SEM_DROP_COS) continue; // بعيد خالص: مش بنوصّله للموديل أصلًا
         const ev = refToEvidence(r.ref);
         if (!ev) continue;
+        const id = typeof ev.s === 'number' ? 'Q:' + ev.s + ':' + ev.a : 'H:' + ev.c + ':' + ev.n;
+        cosById.set(id, cos);
         if (typeof ev.s === 'number') semQ.push(ev);
         else semH.push(ev);
     }
@@ -765,6 +774,17 @@ async function handleAsk(req, res, body) {
         .map((v) => ({ id: 'Q:' + v.s + ':' + v.a, text: v.text }))
         .concat(hadith.map((h) => ({ id: 'H:' + h.c + ':' + h.n, text: h.text })));
     const keep = new Set(weak ? [] : await judgeEvidence(question, items));
+    // لو الموديل مردّش ولا دليل، بنحتفظ بأقوى دليل دلالي لو تشابهه عالي، بدل ما نرمي دليل صح
+    let gateFallback = false;
+    if (!keep.size && cosById.size) {
+        let bestId = '', bestCos = -1;
+        for (const [id, c] of cosById) if (c > bestCos) { bestCos = c; bestId = id; }
+        if (bestCos >= SEM_KEEP_COS) {
+            keep.add(bestId);
+            gateFallback = true;
+            console.log('[gate] الموديل مردّش دليل، احتفظنا بأقوى دليل دلالي (' + bestId + ' cos=' + bestCos.toFixed(3) + ')');
+        }
+    }
     const quranK = quran.filter((v) => keep.has('Q:' + v.s + ':' + v.a));
     const hadithK = hadith.filter((h) => keep.has('H:' + h.c + ':' + h.n));
 
@@ -775,6 +795,16 @@ async function handleAsk(req, res, body) {
             answer: 'الأدلة المتاحة مش كفاية للإجابة على السؤال ده، والأفضل تسأل عالمًا.',
             question, quran: [], hadith: [],
             notice: 'السؤال اتسجل عند صاحب الموقع عشان يجاوب عليه بنفسه.',
+        });
+    }
+
+    // الدليل اللي جاي من البصمات بس (الموديل مردّهوش) بيتعرض من غير إجابة مكتوبة، بتحفّظ
+    if (gateFallback) {
+        await addQuestion(question);
+        return json(res, 200, {
+            mode: 'evidence', question, quran: quranK, hadith: hadithK,
+            answer: 'دي أقرب النصوص اللي لقيتها لسؤالك.',
+            notice: 'النص ده قريب من موضوع السؤال بس مش متأكد إنه بيجاوب عليه بالظبط، فمفيش إجابة مكتوبة. لو محتاج فتوى، اسأل عالمًا.',
         });
     }
 

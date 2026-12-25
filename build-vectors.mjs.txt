@@ -19,6 +19,9 @@ const JINA_MODEL = process.env.JINA_EMBED_MODEL || 'jina-embeddings-v5-text-smal
 const JINA_BATCH = Number(process.env.JINA_BATCH || 64);
 const JINA_DIMS = Number(process.env.VEC_DIMS || 1024);
 const MAX_CHARS = Number(process.env.MAX_CHARS || 200);
+const TAIL_CHARS = Number(process.env.TAIL_CHARS || 100);
+// نسخة نص البصمات: v2 = بنضيف آخر جزء من الحديث الطويل عشان الحكم اللي بييجي في الآخر يدخل في البصمة
+const TEXT_VERSION = process.env.TEXT_VERSION || 'v2';
 const VEC_PATH = process.env.VEC_PATH || 'data.vec';
 const REFS_PATH = process.env.REFS_PATH || 'data.refs';
 const META_PATH = process.env.META_PATH || 'data.vec.meta';
@@ -52,12 +55,18 @@ const seen = new Set();
         items.push({ ref, text: String(text).slice(0, MAX_CHARS) });
     });
 });
+function hadithText(raw) {
+    const t = String(raw || '');
+    if (t.length <= MAX_CHARS + TAIL_CHARS) return t.slice(0, MAX_CHARS);
+    // الحديث الطويل: أول MAX_CHARS + آخر TAIL_CHARS، عشان الحكم اللي في الآخر ما يتقطعش
+    return (t.slice(0, MAX_CHARS) + ' ' + t.slice(-TAIL_CHARS)).replace(/\s+/g, ' ').trim();
+}
 (bundle.hadith || []).forEach((h) => {
     const ref = 'H:' + h[0] + ':' + h[1];
     const sig = norm(h[3]).slice(0, 160);
     if (!sig || seen.has(sig)) return;
     seen.add(sig);
-    items.push({ ref, text: String(h[3]).slice(0, MAX_CHARS) });
+    items.push({ ref, text: hadithText(h[3]) });
 });
 
 const MAX_ITEMS = Number(process.env.MAX_ITEMS || 0);
@@ -215,7 +224,7 @@ async function chooseProvider() {
 
 if (!(await chooseProvider())) process.exit(1);
 
-const signature = provider + '|' + model + '|' + dims;
+const signature = provider + '|' + model + '|' + dims + '|' + TEXT_VERSION;
 let previous = '';
 try {
     previous = fs.readFileSync(META_PATH, 'utf8').trim();
@@ -223,7 +232,7 @@ try {
     previous = '';
 }
 // الملفات القديمة اللي من غير بصمة مزوّد بتعتبر Gemini 768 (زي اللي في الريبو حاليًا)
-if (!previous && provider === 'gemini' && dims === 768) previous = signature;
+if (!previous && provider === 'gemini' && dims === 768) previous = 'gemini|' + model + '|768|v1';
 
 let done = 0;
 if (previous === signature && fs.existsSync(REFS_PATH) && fs.existsSync(VEC_PATH)) {
