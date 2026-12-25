@@ -1,6 +1,8 @@
 name: build-vectors
 on:
   workflow_dispatch:
+  schedule:
+    - cron: '15 8 * * *'
   push:
     paths:
       - data.json.gz
@@ -21,6 +23,7 @@ jobs:
           node-version: 20
       - name: Build vectors
         env:
+          COHERE_API_KEY: ${{ secrets.COHERE_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           cp build-vectors.mjs.txt build-vectors.mjs
@@ -31,6 +34,7 @@ jobs:
           git config user.name "vectors-bot"
           git config user.email "actions@users.noreply.github.com"
           git add -f data.vec data.refs
+          if [ -f data.vec.meta ]; then git add -f data.vec.meta; fi
           if git diff --cached --quiet; then
             echo "no change"
           else
